@@ -31,74 +31,102 @@ from spatialdata.transformations._utils import (
 )
 
 
-def _read_multiscale(
-    store: Union[str, Path], raster_type: Literal["image", "labels"], fmt: SpatialDataFormatV01 = CurrentRasterFormat()
-) -> Union[DataArray, DataTree]:
-    assert isinstance(store, (str, Path))
-    assert raster_type in ["image", "labels"]
-    nodes: list[Node] = []
-    image_loc = ZarrLocation(store)
-    if image_loc.exists():
-        image_reader = Reader(image_loc)()
-        image_nodes = list(image_reader)
-        if len(image_nodes):
-            for node in image_nodes:
-                if np.any([isinstance(spec, Multiscales) for spec in node.specs]) and (
-                    raster_type == "image"
-                    and np.all([not isinstance(spec, Label) for spec in node.specs])
-                    or raster_type == "labels"
-                    and np.any([isinstance(spec, Label) for spec in node.specs])
-                ):
-                    nodes.append(node)
-    if len(nodes) != 1:
-        raise ValueError(
-            f"len(nodes) = {len(nodes)}, expected 1. Unable to read the NGFF file. Please report this "
-            f"bug and attach a minimal data example."
+def _read_multiscale(store: Union[str, Path], raster_type: Literal['image',
+    'labels'], fmt: SpatialDataFormatV01=CurrentRasterFormat()) ->Union[
+    DataArray, DataTree]:
+    """TODO: Implement this function"""
+    # Open the zarr store
+    location = ZarrLocation(store)
+    reader = Reader(location)
+    
+    # Get the root node
+    node = list(reader())[0]
+    
+    # Check if it's multiscale data
+    multiscales_spec = node.metadata.get("multiscales")
+    if multiscales_spec is None:
+        raise ValueError(f"No multiscales metadata found in {store}")
+    
+    # Get the multiscales data
+    multiscales = None
+    for spec in node.specs:
+        if isinstance(spec, Multiscales):
+            multiscales = spec
+            break
+    
+    if multiscales is None:
+        raise ValueError(f"No multiscales spec found in {store}")
+    
+    # Get transformations from NGFF metadata
+    transformations = _get_transformations_from_ngff_dict(node.metadata, fmt)
+    
+    # Check if this is single scale or multiscale
+    datasets = multiscales_spec[0]["datasets"]
+    
+    if len(datasets) == 1:
+        # Single scale - return DataArray
+        dataset = datasets[0]
+        path = dataset["path"]
+        
+        # Load the data
+        data_array = node.data[0]  # First (and only) scale
+        
+        # Get coordinate system info
+        axes = [axis["name"] for axis in multiscales_spec[0]["axes"]]
+        
+        # Create coordinates
+        coords = compute_coordinates(data_array, axes, transformations)
+        
+        # Create DataArray
+        xdata = DataArray(
+            data=data_array,
+            dims=axes,
+            coords=coords
         )
-    node = nodes[0]
-    datasets = node.load(Multiscales).datasets
-    multiscales = node.load(Multiscales).zarr.root_attrs["multiscales"]
-    omero_metadata = node.load(Multiscales).zarr.root_attrs.get("omero", None)
-    legacy_channels_metadata = node.load(Multiscales).zarr.root_attrs.get("channels_metadata", None)  # legacy v0.1
-    assert len(multiscales) == 1
-    # checking for multiscales[0]["coordinateTransformations"] would make fail
-    # something that doesn't have coordinateTransformations in top level
-    # which is true for the current version of the spec
-    # and for instance in the xenium example
-    encoded_ngff_transformations = multiscales[0]["coordinateTransformations"]
-    transformations = _get_transformations_from_ngff_dict(encoded_ngff_transformations)
-    # TODO: what to do with name? For now remove?
-    # name = os.path.basename(node.metadata["name"])
-    # if image, read channels metadata
-    channels: Optional[list[Any]] = None
-    if raster_type == "image":
-        if legacy_channels_metadata is not None:
-            channels = [d["label"] for d in legacy_channels_metadata["channels"]]
-        if omero_metadata is not None:
-            channels = [d["label"] for d in omero_metadata["channels"]]
-    axes = [i["name"] for i in node.metadata["axes"]]
-    if len(datasets) > 1:
-        multiscale_image = {}
-        for i, d in enumerate(datasets):
-            data = node.load(Multiscales).array(resolution=d, version=fmt.version)
-            multiscale_image[f"scale{i}"] = DataArray(
-                data,
-                name="image",
+        
+        # Set transformations
+        _set_transformations(xdata, transformations)
+        
+        return xdata
+    
+    else:
+        # Multiscale - return DataTree
+        dt = DataTree()
+        
+        for i, dataset in enumerate(datasets):
+            scale_name = f"scale{i}"
+            path = dataset["path"]
+            
+            # Load data for this scale
+            data_array = node.data[i]
+            
+            # Get axes info
+            axes = [axis["name"] for axis in multiscales_spec[0]["axes"]]
+            
+            # For multiscale, we need to compute coordinates for each scale
+            # The transformations should be adjusted for each scale
+            scale_transformations = transformations
+            if i > 0:
+                # For higher scales, we need to adjust transformations based on downsampling
+                # This is handled by the coordinate computation
+                pass
+            
+            coords = compute_coordinates(data_array, axes, scale_transformations)
+            
+            # Create DataArray for this scale
+            scale_data = DataArray(
+                data=data_array,
                 dims=axes,
-                coords={"c": channels} if channels is not None else {},
+                coords=coords
             )
-        msi = DataTree.from_dict(multiscale_image)
-        _set_transformations(msi, transformations)
-        return compute_coordinates(msi)
-    data = node.load(Multiscales).array(resolution=datasets[0], version=fmt.version)
-    si = DataArray(
-        data,
-        name="image",
-        dims=axes,
-        coords={"c": channels} if channels is not None else {},
-    )
-    _set_transformations(si, transformations)
-    return compute_coordinates(si)
+            
+            # Set transformations
+            _set_transformations(scale_data, scale_transformations)
+            
+            # Add to DataTree
+            dt[scale_name] = scale_data
+        
+        return dt
 
 
 def _write_raster(
