@@ -44,14 +44,27 @@ from spatialdata.transformations.transformations import (
 
 # suppress logger debug from ome_zarr with context manager
 @contextmanager
+@contextmanager
 def ome_zarr_logger(level: Any) -> Generator[None, None, None]:
-    logger = logging.getLogger("ome_zarr")
-    current_level = logger.getEffectiveLevel()
-    logger.setLevel(level)
+    """
+    A context manager to temporarily set the logging level for the 'ome_zarr' logger.
+
+    Parameters
+    ----------
+    level : Any
+        The logging level to set for the 'ome_zarr' logger.
+
+    Yields
+    ------
+    None
+    """
+    ome_zarr_log = logging.getLogger("ome_zarr")
+    original_level = ome_zarr_log.level
+    ome_zarr_log.setLevel(level)
     try:
         yield
     finally:
-        logger.setLevel(current_level)
+        ome_zarr_log.setLevel(original_level)
 
 
 def _get_transformations_from_ngff_dict(
